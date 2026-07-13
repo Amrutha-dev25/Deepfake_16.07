@@ -9,12 +9,26 @@ amp_enabled: true   # mixed precision - RTX 4500 Ada supports this well
 # contribute gradient to every method's presence signal from epoch 1).
 # ===========================================================================
 stage_a_set_detection:
-  epochs: 80
-  lr: 0.00002
-  weight_decay: 0.0001
+  epochs: 30
+  weight_decay: 0.0005       # was 0.0001 - a bit more regularization
   optimizer: "adamw"
   scheduler: "cosine"
-  warmup_epochs: 2
+  warmup_epochs: 2              # now actually wired up in code (linear warmup -> cosine decay)
+  grad_clip_norm: 1.0           # clip gradient norm before each optimizer step
+  # differential LR, one value per component instead of a single shared
+  # backbone/head split - the 3 pretrained backbones stay low (they already
+  # carry useful pretrained features and shouldn't be blown away early by a
+  # randomly-initialized head's gradients); fusion+head train faster since
+  # they start from scratch.
+  rgb_lr: 0.00002
+  srm_lr: 0.00002
+  dct_lr: 0.00002
+  fusion_lr: 0.0002
+  head_lr: 0.0002
+  # freeze all 3 backbones for this many initial epochs so the randomly
+  # initialized fusion+set_head can warm up first, before backbone gradients
+  # start flowing. Set to 0 to disable and train everything jointly from epoch 0.
+  freeze_backbone_epochs: 2
   # BCE-with-logits per method, summed/averaged across 5 methods
   pos_weight_balancing: true   # see training/losses.py - corrects for the fact
                                  # that with always-3-of-5 positive labels per
@@ -39,11 +53,9 @@ stage_b_sequence:
   freeze_stage_a: true
 
 early_stopping:
-  enabled: false   # early stopping fully disabled - will always train the complete
-                     # 80-epoch schedule regardless of validation plateau/regression
-  patience: 10       # inert while enabled=false, kept for reference if re-enabled later
+  patience: 12          # was 6 - give the warmup + differential-LR schedule more room before giving up
   metric: "val_exact_set_match_acc"
 
 checkpoint:
   save_every_n_epochs: 1
-  keep_best_only: false   # keep all - useful for ablation later, disk space permitting
+  keep_best_only: true   # was false - only keep stageA_best.pt, skip the per-epoch dump

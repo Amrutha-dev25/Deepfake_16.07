@@ -2,7 +2,12 @@ rgb_backbone:
   type: "video_swin_t"        # alternatives: "timesformer", "videomae_base"
   pretrained: true
   embedding_dim: 768
-  freeze_after_stage1: true   # set false during stage4 joint finetune (handled in code, not here)
+  # this is Stage A joint training from scratch (see module docstring), so there's
+  # no "stage1" to freeze after - the actual freeze mechanism is the temporary,
+  # config-driven train_config.stage_a_set_detection.freeze_backbone_epochs
+  # warmup instead. Left here (set false) only so downstream code that still
+  # reads this key doesn't break.
+  freeze_after_stage1: false
 
 srm_backbone:
   type: "efficientnet_b4"
@@ -19,7 +24,7 @@ dct_backbone:
 fusion:
   input_dim: 1792              # 768 + 512 + 512
   hidden_dims: [512, 256]
-  dropout: 0.3
+  dropout: 0.5                 # was 0.3 - more regularization now that augmentation is on too
 
 # ===========================================================================
 # STAGE A: Set detection head (multi-label, order-agnostic)
@@ -29,19 +34,12 @@ fusion:
 # sequence prediction given how signal degrades across chained blending.
 # ===========================================================================
 set_head:
-  type: "classification_10way"    # was "multilabel_mlp" - see chat discussion
-                                    # for why: BCE-per-method loss doesn't
-                                    # directly optimize the top-3/exact-match
-                                    # objective. Set back to "multilabel_mlp"
-                                    # to roll back to the original head.
+  type: "multilabel_mlp"
   hidden_dim: 256
-  num_methods: 5                  # only used by the multilabel_mlp head
-  num_classes: 10                 # only used by classification_10way head - must equal C(num_methods, 3)
-  dropout: 0.3
-  # multilabel_mlp only: at inference, top-3 sigmoid scores are taken as the
-  # predicted set (we know every video has exactly 3 manipulations, so this is
-  # a safe assumption). classification_10way uses plain argmax instead - no
-  # selection/top_k config needed for it.
+  num_methods: 5                # one sigmoid output per method (DF, F2F, FSh, FS, NT)
+  dropout: 0.5                  # was 0.3
+  # at inference, top-3 sigmoid scores are taken as the predicted set
+  # (we know every video has exactly 3 manipulations, so this is a safe assumption)
   selection: "top_k"
   top_k: 3
 

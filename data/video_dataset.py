@@ -6,25 +6,115 @@ and configured on in configs/paths.yaml; otherwise extracts everything live from
 raw .mp4 on each call (much slower - fine for quick testing, not for real training).
 """
 import os
+import random
 
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset
 import numpy as np
 import pandas as pd
 import yaml
+import torchvision.transforms.functional as TF
 
 from data.frame_sampler import sample_frame_indices, extract_frames_at_indices
 from data.preprocessing.srm_filters import extract_srm_residual_batch
 from data.preprocessing.dct_features import extract_dct_energy_map_batch
 
 
+class VideoClipAugmentor:
+    """
+    Train-only augmentation applied per-clip (same random parameters shared across
+    all T frames of a clip, so temporal consistency is preserved - flickering
+    per-frame-random augmentation would itself become a spurious cue for the model).
+
+    Geometric transforms (horizontal flip, resized crop) are applied to RGB, SRM,
+    and DCT alike, since all 3 streams are spatially aligned per frame and must
+    stay aligned after augmentation.
+
+    Color jitter and Gaussian blur are RGB-ONLY: SRM residuals and DCT energy maps
+    are not natural images - they encode noise/frequency statistics that color
+    jitter or blur would corrupt, destroying exactly the forensic signal those
+    two streams exist to capture.
+    """
+
+    def __init__(self, resize_to, hflip_p: float = 0.5, crop_scale=(0.8, 1.0),
+                 color_jitter_p: float = 0.5, blur_p: float = 0.2):
+        self.resize_to = resize_to
+        self.hflip_p = hflip_p
+        self.crop_scale = crop_scale
+        self.color_jitter_p = color_jitter_p
+        self.blur_p = blur_p
+
+    def __call__(self, rgb: torch.Tensor, srm: torch.Tensor, dct: torch.Tensor):
+        """
+        Args:
+            rgb, srm, dct: each (T, 3, H, W) float tensors
+        Returns:
+            augmented (rgb, srm, dct), same shapes
+        """
+        T, C, H, W = rgb.shape
+        do_flip = random.random() < self.hflip_p
+
+        i, j, crop_h, crop_w = self._sample_crop_params(H, W)
+        do_jitter = random.random() < self.color_jitter_p
+        do_blur = random.random() < self.blur_p
+        brightness, contrast, saturation, hue = self._sample_jitter_params()
+
+        rgb_frames, srm_frames, dct_frames = [], [], []
+        for t in range(T):
+            r, s, d = rgb[t], srm[t], dct[t]
+
+            # --- geometric: applied identically to all 3 streams ---
+            r = TF.resized_crop(r, i, j, crop_h, crop_w, list(self.resize_to), antialias=True)
+            s = TF.resized_crop(s, i, j, crop_h, crop_w, list(self.resize_to), antialias=True)
+            d = TF.resized_crop(d, i, j, crop_h, crop_w, list(self.resize_to), antialias=True)
+            if do_flip:
+                r = TF.hflip(r)
+                s = TF.hflip(s)
+                d = TF.hflip(d)
+
+            # --- photometric: RGB only ---
+            if do_jitter:
+                r = TF.adjust_brightness(r, brightness)
+                r = TF.adjust_contrast(r, contrast)
+                r = TF.adjust_saturation(r, saturation)
+                r = TF.adjust_hue(r, hue)
+            if do_blur:
+                r = TF.gaussian_blur(r, kernel_size=[3, 3], sigma=[0.1, 1.5])
+
+            rgb_frames.append(r)
+            srm_frames.append(s)
+            dct_frames.append(d)
+
+        return torch.stack(rgb_frames), torch.stack(srm_frames), torch.stack(dct_frames)
+
+    def _sample_crop_params(self, H, W):
+        scale = random.uniform(*self.crop_scale)
+        crop_h = max(1, int(round(H * (scale ** 0.5))))
+        crop_w = max(1, int(round(W * (scale ** 0.5))))
+        crop_h, crop_w = min(crop_h, H), min(crop_w, W)
+        i = random.randint(0, H - crop_h)
+        j = random.randint(0, W - crop_w)
+        return i, j, crop_h, crop_w
+
+    def _sample_jitter_params(self):
+        brightness = random.uniform(0.8, 1.2)
+        contrast = random.uniform(0.8, 1.2)
+        saturation = random.uniform(0.8, 1.2)
+        hue = random.uniform(-0.05, 0.05)
+        return brightness, contrast, saturation, hue
+
+
 class SeqDeepFakeDataset(Dataset):
-    def __init__(self, split_csv_path: str, paths_cfg: dict, data_cfg: dict):
+    def __init__(self, split_csv_path: str, paths_cfg: dict, data_cfg: dict, is_train: bool = False):
         """
         Args:
             split_csv_path: path to train.csv / val.csv / test.csv (from dataset_builder.py)
             paths_cfg: loaded configs/paths.yaml dict
             data_cfg: loaded configs/data_config.yaml dict
+            is_train: if True, applies the train-only augmentation pipeline below.
+                      val/test always pass is_train=False and are left unchanged,
+                      so validation numbers stay a clean measure of real performance.
         """
         self.df = pd.read_csv(split_csv_path)
         self.paths_cfg = paths_cfg
@@ -34,6 +124,16 @@ class SeqDeepFakeDataset(Dataset):
         self.resize_to = tuple(data_cfg["frame_sampling"]["resize_to"])
         self.num_frames = data_cfg["frame_sampling"]["num_frames"]
         self.sample_method = data_cfg["frame_sampling"]["method"]
+
+        self.is_train = is_train
+        aug_cfg = data_cfg.get("augmentation", {})
+        self.augmentor = VideoClipAugmentor(
+            resize_to=self.resize_to,
+            hflip_p=aug_cfg.get("hflip_p", 0.5),
+            crop_scale=tuple(aug_cfg.get("crop_scale", (0.8, 1.0))),
+            color_jitter_p=aug_cfg.get("color_jitter_p", 0.5),
+            blur_p=aug_cfg.get("blur_p", 0.2),
+        ) if is_train else None
 
     def __len__(self):
         return len(self.df)
@@ -75,6 +175,9 @@ class SeqDeepFakeDataset(Dataset):
         srm = srm.permute(0, 3, 1, 2) if srm.dim() == 4 else srm  # (T, 3, H, W)
         dct = dct.permute(0, 3, 1, 2) if dct.dim() == 4 else dct  # (T, 3, H, W)
 
+        if self.is_train and self.augmentor is not None:
+            rgb, srm, dct = self.augmentor(rgb, srm, dct)
+
         set_vector = torch.tensor(
             [int(v) for v in str(row["set_vector"]).split(",")], dtype=torch.float32
         )  # (5,) multi-hot, e.g. [1,1,0,1,0] - PRIMARY label for Stage A
@@ -101,39 +204,18 @@ def build_dataloaders(paths_cfg: dict, data_cfg: dict):
     """Convenience function: builds train/val/test DataLoaders from the split CSVs."""
     from torch.utils.data import DataLoader
 
-    dl_cfg = data_cfg["dataloader"]
-    num_workers = dl_cfg["num_workers"]
-
-    # persistent_workers and prefetch_factor are only valid when num_workers > 0
-    # (PyTorch raises if you pass them with num_workers=0). Using .get() with
-    # defaults keeps this backward-compatible with older data_config.yaml files
-    # that don't have these keys at all.
-    persistent_workers = dl_cfg.get("persistent_workers", False) and num_workers > 0
-    prefetch_factor = dl_cfg.get("prefetch_factor", None) if num_workers > 0 else None
-
     loaders = {}
     for split in ["train", "val", "test"]:
         csv_path = os.path.join(paths_cfg["splits_dir"], f"{split}.csv")
-        dataset = SeqDeepFakeDataset(csv_path, paths_cfg, data_cfg)
-
-        dl_kwargs = dict(
-            batch_size=dl_cfg["batch_size"],
+        dataset = SeqDeepFakeDataset(csv_path, paths_cfg, data_cfg, is_train=(split == "train"))
+        loaders[split] = DataLoader(
+            dataset,
+            batch_size=data_cfg["dataloader"]["batch_size"],
             shuffle=(split == "train"),
-            num_workers=num_workers,
-            pin_memory=dl_cfg["pin_memory"],
+            num_workers=data_cfg["dataloader"]["num_workers"],
+            pin_memory=data_cfg["dataloader"]["pin_memory"],
             drop_last=(split == "train"),
         )
-        if num_workers > 0:
-            dl_kwargs["persistent_workers"] = persistent_workers
-            if prefetch_factor is not None:
-                dl_kwargs["prefetch_factor"] = prefetch_factor
-
-        loaders[split] = DataLoader(dataset, **dl_kwargs)
-
-    print(f"[DataLoader config] num_workers={num_workers}  pin_memory={dl_cfg['pin_memory']}  "
-          f"persistent_workers={persistent_workers}  prefetch_factor={prefetch_factor}  "
-          f"batch_size={dl_cfg['batch_size']}")
-
     return loaders
 
 

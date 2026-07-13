@@ -49,7 +49,16 @@ split:
 
 dataloader:
   batch_size: 8          # per-stream tensors at 16x224x224x3 - conservative for 25.8GB VRAM headroom alongside model
-  num_workers: 4          # reverted from any 0 value you may have set - 0 disables all prefetch overlap
-  pin_memory: true         # required for non_blocking=True .to(device) calls to actually be async
-  persistent_workers: true # avoids respawning worker processes at the start of every epoch (real overhead on Windows spawn-based multiprocessing)
-  prefetch_factor: 2       # each worker prepares 2 batches ahead of when the GPU needs them
+  num_workers: 6
+  pin_memory: true
+
+# Train-only augmentation (see data/video_dataset.py:VideoClipAugmentor).
+# Applied identically to all frames within a clip (not per-frame) to keep the
+# clip temporally consistent. Geometric ops (flip/crop) apply to all 3 streams;
+# color jitter and blur apply to RGB only, since SRM/DCT aren't natural images.
+# Val/test are never augmented.
+augmentation:
+  hflip_p: 0.5
+  crop_scale: [0.8, 1.0]     # RandomResizedCrop area scale range
+  color_jitter_p: 0.5        # probability of applying jitter at all, per clip
+  blur_p: 0.2                # probability of applying gaussian blur, per clip
